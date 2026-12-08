@@ -7,6 +7,7 @@ from pathlib import Path
 
 STORE = Path(__file__).with_name("lessons.json")
 FIELDS = {"id", "tags", "trigger", "evidence", "action", "status", "supersedes"}
+MAX_STDIN_BYTES = 1_048_576
 
 def words(value):
     return set(re.findall(r"\w+", value.casefold()))
@@ -72,20 +73,34 @@ def retrieve(rows, query, budget=2000, limit=5):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["validate", "retrieve"])
-    parser.add_argument("query", nargs="?", default="")
+    parser.add_argument("query", nargs="?")
     parser.add_argument("--budget", type=int, default=2000)
     parser.add_argument("--limit", type=int, default=5)
+    parser.add_argument("--stdin", action="store_true")
     args = parser.parse_args()
     try:
-        rows = json.loads(STORE.read_text(encoding="utf-8"))
+        if args.stdin:
+            if args.command != "validate":
+                raise ValueError("--stdin is only supported with validate")
+            if args.query is not None:
+                raise ValueError("--stdin requires validate without a query")
+            payload = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+            if len(payload) > MAX_STDIN_BYTES:
+                raise ValueError("JSON input exceeds 1 MiB")
+            try:
+                rows = json.loads(payload.decode("utf-8"))
+            except (UnicodeError, ValueError, RecursionError):
+                raise ValueError("Expected UTF-8 lesson JSON on stdin") from None
+        else:
+            rows = json.loads(STORE.read_text(encoding="utf-8"))
         validate(rows)
         if args.command == "retrieve":
             if args.budget < 2:
                 raise ValueError("Budget must fit an empty JSON array")
-            print(json.dumps(retrieve(rows, args.query, args.budget, args.limit), ensure_ascii=True))
+            print(json.dumps(retrieve(rows, args.query or "", args.budget, args.limit), ensure_ascii=True))
         else:
             print("OK")
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0
