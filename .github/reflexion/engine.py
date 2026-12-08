@@ -7,6 +7,7 @@ from pathlib import Path
 
 STORE = Path(__file__).with_name("lessons.json")
 FIELDS = {"id", "tags", "trigger", "evidence", "action", "status", "supersedes"}
+MAX_STDIN_BYTES = 1_048_576
 
 def words(value):
     return set(re.findall(r"\w+", value.casefold()))
@@ -75,9 +76,18 @@ def main():
     parser.add_argument("query", nargs="?", default="")
     parser.add_argument("--budget", type=int, default=2000)
     parser.add_argument("--limit", type=int, default=5)
+    parser.add_argument("--stdin", action="store_true")
     args = parser.parse_args()
     try:
-        rows = json.loads(STORE.read_text(encoding="utf-8"))
+        if args.stdin:
+            if args.command != "validate":
+                raise ValueError("--stdin is only supported with validate")
+            payload = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+            if len(payload) > MAX_STDIN_BYTES:
+                raise ValueError("JSON input exceeds 1 MiB")
+            rows = json.loads(payload.decode("utf-8"))
+        else:
+            rows = json.loads(STORE.read_text(encoding="utf-8"))
         validate(rows)
         if args.command == "retrieve":
             if args.budget < 2:
@@ -85,7 +95,7 @@ def main():
             print(json.dumps(retrieve(rows, args.query, args.budget, args.limit), ensure_ascii=True))
         else:
             print("OK")
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

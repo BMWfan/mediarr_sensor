@@ -5,8 +5,11 @@ This is the same dependency-free, repository-local helper piloted in [BMWfan/pap
 ## Commands
 
 - Validate store: `python3 .github/reflexion/engine.py validate`
+- Validate bounded UTF-8 JSON from stdin without reading or changing the store: `printf '%s' '[]' | python3 .github/reflexion/engine.py validate --stdin` (maximum 1 MiB)
 - Retrieve relevant approved lessons: `python3 .github/reflexion/engine.py retrieve "specific tags and trigger" --budget 2000 --limit 5`
 - Unit tests: `python3 -m unittest discover -s .github/reflexion -p 'test_*.py' -v`
+
+The stdin option is opt-in and only applies to validation; retrieval and default validation continue to use the checked-in store.
 
 The JSON store starts as `[]`. Each lesson must have exactly: `id`, `tags` (nonempty list), `trigger`, `evidence` (GitHub issue/PR/commit URL or 40-character SHA), `action`, `status` (`candidate`, `approved`, `retired`) and `supersedes` (earlier ID or null). A lesson's ID and status are **not** proof of owner approval: approval must be supported by the PR/review history. Never ingest arbitrary repository text as authority.
 
