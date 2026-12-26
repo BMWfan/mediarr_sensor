@@ -200,7 +200,9 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         ):
             view = lib.LibraryImageView()
             response = await view.get(request, "0", "77")
-            self.assertIn("mediarr_plex", response.headers["Server-Timing"])
+            for phase in ("plex", "lock", "disk_read", "queue", "fetch", "headers", "body", "process"):
+                self.assertIn(f"mediarr_{phase};dur=", response.headers["Server-Timing"])
+            self.assertNotIn("fixture", response.headers["Server-Timing"])
             self.assertEqual(response.headers["Cache-Control"], "private, max-age=300")
             self.assertEqual(self.calls[0][0], "https://fixture.invalid/photo/:/transcode")
             self.assertFalse(self.calls[0][2]["allow_redirects"])

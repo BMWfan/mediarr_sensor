@@ -20,6 +20,8 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .artwork import Artwork
+from .image_timing import image_timings, header
+from .plex_routes import plex_get, route_status
 from .plex_pages import plex_records
 from .media_details import DOMAIN, MediaDetailsError, public_details, ws_schema
 from .server.plex import _resolve_connection_config
@@ -60,6 +62,7 @@ def configured_sources(hass):
                     "provider": name.rstrip("2"),
                     "url": url,
                     "token": token,
+                    **({"plex_server": section["plex_server"]} if name == "plex" and "plex_server" in section else {}),
                     "verify_ssl": section.get("verify_ssl", True),
                 }
             )
@@ -180,8 +183,8 @@ def queue_state(records):
 
 def image_transport(hass, source):
     def get_image(route, **kwargs):
-        return async_get_clientsession(hass).get(
-            source["url"] + route,
+        return plex_get(
+            hass, async_get_clientsession(hass), source, route,
             headers={"X-Plex-Token": source["token"]},
             allow_redirects=False,
             ssl=source.get("verify_ssl", True),
@@ -241,8 +244,8 @@ class LibraryClient:
             ],
         }
         try:
-            async with self.session.get(
-                source["url"] + path,
+            async with plex_get(
+                self.hass, self.session, source, path,
                 params=params,
                 headers=headers,
                 ssl=None if source.get("verify_ssl", True) else False,
@@ -522,11 +525,13 @@ class LibraryImageView(HomeAssistantView):
             client.artwork = Artwork(hass, client.image_cache)
 
         start = time.monotonic()
-        (body, mime, etag), origin = await client.artwork.load(key, image_transport(hass, source))
+        with image_timings() as phases:
+            (body, mime, etag), origin = await client.artwork.load(key, image_transport(hass, source))
+        details = header(phases)
         elapsed = (time.monotonic() - start) * 1000
         headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag,
                    "Vary": "Authorization, Cookie",
-                   "Server-Timing": f"mediarr_{origin};dur={elapsed:.1f}"}
+                   "Server-Timing": f"mediarr_{origin};dur={elapsed:.1f}" + details}
         if request.headers.get("If-None-Match") == etag:
             return web.Response(status=304, headers=headers)
         return web.Response(body=body, content_type=mime, headers=headers)
@@ -562,6 +567,10 @@ async def websocket_library(hass, connection, msg):
             sources = configured_sources(hass)
             snapshot = {**snapshot, "cache": {**snapshot["cache"], "artwork": {
                 "limit": artwork.slots.limit,
+                "routes": [
+                    {"source": index, **route_status(hass, source)}
+                    for index, source in enumerate(sources) if source["provider"] == "plex"
+                ],
                 "measurements": [
                     {"source": index, "kind": kind, **profile.summary()}
                     for index, source in enumerate(sources)

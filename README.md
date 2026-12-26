@@ -387,3 +387,28 @@ rejected authentication, missing/ambiguous titles and temporary availability.
 Tests: with Home Assistant's Python dependencies installed, run
 `python -m unittest discover -s tests -v`. These tests use a fake TMDB transport;
 they do not require or expose a real TMDB key.
+
+### Automatic Plex routing and image timings
+
+The integration makes Plex requests from Home Assistant. For Home Assistant Plex
+and Plex account connections it tries a verified local server first, a direct
+connection next and Relay last. A healthy configured LAN address needs no
+cloud lookup. Otherwise it queries Plex resources and accepts only HTTPS
+Plex Direct origins for the same machine. Manual addresses remain fixed.
+Older account entries need one successful identity check at the configured
+address before switching. There is no automatic downgrade to HTTP.
+
+Connection failures and gateway responses (502, 503, 504) suppress a route
+for 60 seconds. The next read after that can return to LAN. Authentication
+errors and rate limits do not trigger retries. Discovery is cached in memory
+for 15 minutes. A route change does not change the image cache key.
+
+Administrators can inspect the most recent route and switch count in
+`mediarr/library` on page 1 under `cache.artwork.routes`. On library image
+responses, inspect `Server-Timing` in the browser network panel. The
+`mediarr_` prefix marks backend timings in ms. The origin metric is the
+total. Look at lock, disk_read, queue, fetch and process for individual costs.
+Fetch includes headers and body. Headers includes route selection. Do not
+sum nested timings. The via description identifies the selected route for
+an upstream read. Cache hits need no upstream route. These metrics exclude
+browser download, decoding and painting.
