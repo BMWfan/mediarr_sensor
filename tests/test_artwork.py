@@ -200,10 +200,21 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         ):
             view = lib.LibraryImageView()
             response = await view.get(request, "0", "77")
-            self.assertIn("mediarr_plex", response.headers["Server-Timing"])
+            for phase in ("plex", "lock", "disk_read", "queue", "fetch", "headers", "body", "process"):
+                self.assertIn(f"mediarr_{phase};dur=", response.headers["Server-Timing"])
+            self.assertNotIn("fixture", response.headers["Server-Timing"])
             self.assertEqual(response.headers["Cache-Control"], "private, max-age=300")
             self.assertEqual(self.calls[0][0], "https://fixture.invalid/photo/:/transcode")
             self.assertFalse(self.calls[0][2]["allow_redirects"])
             self.assertEqual(self.calls[0][1]["url"], "/library/metadata/77/thumb")
             request.headers["If-None-Match"] = response.headers["ETag"]
             self.assertEqual((await view.get(request, "0", "77")).status, 304)
+
+    async def test_fetch_includes_failed_transcode_before_original(self):
+        from custom_components.mediarr.image_timing import image_timings
+        self.status = 415
+        with image_timings() as phases:
+            await self.loader.load(self.key, self.get)
+        self.assertEqual(len(self.calls), 2)
+        self.assertGreaterEqual(phases["fetch"], phases["headers"] + phases["body"])
+        await self.loader.writer

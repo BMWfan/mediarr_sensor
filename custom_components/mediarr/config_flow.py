@@ -659,30 +659,8 @@ def _parse_plex_server_resources(payload: Any) -> list[dict[str, Any]]:
 
 
 def _pick_preferred_plex_connection(resource: dict[str, Any]) -> dict[str, Any] | None:
-    connections = resource.get("connections")
-    if not isinstance(connections, list):
-        return None
-
-    candidates = [candidate for candidate in connections if isinstance(candidate, dict)]
-    if not candidates:
-        return None
-
-    candidates.sort(
-        key=lambda connection: (
-            not bool(connection.get("local")),
-            bool(connection.get("relay")),
-            bool(connection.get("is_plex_direct")),
-            not str(connection.get("uri", "")).startswith("https://"),
-        )
-    )
-    selected = dict(candidates[0])
-    if (
-        bool(selected.get("local"))
-        and bool(selected.get("is_plex_direct"))
-        and selected.get("address_uri")
-    ):
-        selected["uri"] = selected["address_uri"]
-    return selected
+    from .plex_policy import account_connection
+    return account_connection(resource)
 
 
 async def _async_fetch_plex_server_resources(
@@ -692,19 +670,22 @@ async def _async_fetch_plex_server_resources(
     plex_token: str,
 ) -> list[dict[str, Any]]:
     session = async_get_clientsession(hass)
+    payload = await _plex_resources(session, client_identifier, plex_token)
+    return _parse_plex_server_resources(payload)
+
+
+async def _plex_resources(session, client_identifier, plex_token):
+    """Do not follow redirects or log discovery contents."""
     async with async_timeout.timeout(15):
         async with session.get(
             "https://plex.tv/api/v2/resources",
             params={"includeHttps": "1", "includeRelay": "1"},
             headers=_build_plex_headers(client_identifier, token=plex_token),
+            allow_redirects=False,
         ) as response:
             if response.status != 200:
-                body = await response.text()
-                raise RuntimeError(
-                    f"Plex resources fetch failed (status={response.status}, response={body})"
-                )
-            payload = await response.json()
-    return _parse_plex_server_resources(payload)
+                raise RuntimeError(f"Plex resources fetch failed ({response.status})")
+            return await response.json()
 
 
 def _plex_server_select_schema(
@@ -1254,6 +1235,7 @@ class MediarrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "use_ha_plex": False,
             "plex_entry_id": None,
             "url": str(connection["uri"]),
+            "plex_server": server_resource.get("client_identifier"),
             "token": str(self._plex_auth_token),
             "verify_ssl": str(connection["uri"]).startswith("https://"),
             TMDB_KEY_FIELD: tmdb_api_key,
@@ -2105,6 +2087,7 @@ class MediarrOptionsFlow(config_entries.OptionsFlow):
             "use_ha_plex": False,
             "plex_entry_id": None,
             "url": str(connection["uri"]),
+            "plex_server": server_resource.get("client_identifier"),
             "token": str(self._plex_auth_token),
             "verify_ssl": str(connection["uri"]).startswith("https://"),
             TMDB_KEY_FIELD: pending.get(TMDB_KEY_FIELD),

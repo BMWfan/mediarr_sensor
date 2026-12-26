@@ -216,6 +216,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return True
 
     domain_data.get("entries", {}).pop(entry.entry_id, None)
+    domain_data.pop("plex_routes", None)
     if artwork := getattr(domain_data.get("library_client"), "artwork", None):
         artwork.stop()
         await artwork.stop_writer()

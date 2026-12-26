@@ -15,6 +15,7 @@ import time
 import aiohttp
 from aiohttp import web
 
+from .image_timing import record
 from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize, valid_rendition
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,7 +88,10 @@ async def _fetch(get, key, mode):
     params = {"url": path + (f"?v={revision}" if revision else ""), "width": width, "height": height,
               "minSize": 0, "upscale": 0}
     route, query = (path, None) if mode == "original" else ("/photo/:/transcode", params)
+    started = time.monotonic()
     async with get(route, params=query) as response:
+        received = time.monotonic()
+        record("headers", received - started)
         if query and response.status in (400, 404, 405, 415, 501):
             raise Unsupported()
         if response.status == 413 or (response.status == 200 and (response.content_length or 0) > MAX_IMAGE):
@@ -99,6 +103,7 @@ async def _fetch(get, key, mode):
             if len(body) + len(chunk) > MAX_IMAGE:
                 raise _error(413)
             body.extend(chunk)
+        record("body", time.monotonic() - received)
         if not _matches(body, response.content_type):
             raise _error(404)
         return bytes(body), response.content_type
@@ -206,6 +211,7 @@ class Artwork:
         start = time.monotonic()
         try:
             async with state[0]:
+                record("lock", time.monotonic() - start)
                 cached = self.cache.get(key)
                 if cached and time.monotonic()-cached[0] < (REVISION_TTL if key[3] else 300):
                     self.cache.move_to_end(key)
@@ -214,7 +220,9 @@ class Artwork:
                 if failure and failure[0] > time.monotonic():
                     raise _error(failure[1])
                 self.failed.pop(key, None)
+                reading = time.monotonic()
                 value = await self.disk(key)
+                record("disk_read", time.monotonic() - reading)
                 origin = "disk"
                 if not value:
                     if background and not self.idle():
@@ -255,8 +263,11 @@ class Artwork:
 
     async def measure(self, get, key, mode):
         start = time.monotonic()
-        body, mime = await _fetch(get, key, mode)
-        received = time.monotonic()
+        try:
+            body, mime = await _fetch(get, key, mode)
+        finally:
+            received = time.monotonic()
+            record("fetch", received - start)
         size = len(body)
         if mode == "original":
             scaled = await self.hass.async_add_executor_job(resize, body, key[2])
@@ -266,6 +277,7 @@ class Artwork:
         elif not await self.hass.async_add_executor_job(valid_rendition, body, mime):
             raise _error(404)
         ready = time.monotonic()
+        record("process", ready - received)
         metrics = ((received-start)*1000, (ready-start)*1000, size, len(body))
         _LOGGER.debug("Artwork %s %s fetch_ms=%.1f ready_ms=%.1f received=%d output=%d",
                       key[2], mode, *metrics)
@@ -275,8 +287,10 @@ class Artwork:
         return not self.foreground and time.monotonic()-self.last_request > 1
 
     async def fetch(self, get, key, start, background):
+        queued = time.monotonic()
         async with self.slots.slot(key[2] == "art"):
             sent = time.monotonic()
+            record("queue", sent - queued)
             profile = self.profile(key)
             compare = background and profile.attempts < 6 and len(profile.pairs) < 4
             original = bool(profile.attempts % 2) if compare else profile.original
@@ -311,7 +325,15 @@ class Artwork:
                 return int(row.get("added") or 0)
             except (TypeError, ValueError):
                 return 0
-        recent = sorted(rows, key=added, reverse=True)
+        def landing_priority(row):
+            # Match Cinema's default filter, including partially watched series.
+            progress = row.get("episode_progress") or {}
+            watched = row.get("watched") is True
+            if row.get("media_type") == "tv" and progress.get("available") is True:
+                watched = not progress.get("unwatched_count")
+            return watched, -added(row)
+
+        recent = sorted(rows, key=landing_priority)
         jobs = []
         def append_images(kind, batch):
             for row in batch:

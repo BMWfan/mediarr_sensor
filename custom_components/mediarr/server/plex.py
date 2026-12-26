@@ -2,8 +2,8 @@
 import hashlib
 import logging
 import xml.etree.ElementTree as ET
-import aiohttp
 import re
+import aiohttp
 import async_timeout
 import voluptuous as vol
 from tempfile import NamedTemporaryFile
@@ -13,6 +13,8 @@ from datetime import datetime
 from urllib.parse import urlparse
 from homeassistant.const import CONF_TOKEN, CONF_URL
 import homeassistant.helpers.config_validation as cv
+from ..plex_policy import trusted_origin
+from ..plex_routes import plex_get
 from ..artwork_policy import MAX_IMAGE, SIZES, resize
 from ..common.const import CONF_MAX_ITEMS, DEFAULT_MAX_ITEMS
 from ..common.tmdb_sensor import TMDBMediaSensor
@@ -90,6 +92,7 @@ def _resolve_ha_plex_connection(hass, entry_id: str | None = None) -> dict[str, 
 
     return {
         "entry_id": selected_entry.entry_id,
+        "plex_server": selected_entry.data.get("server_id") or getattr(selected_entry, "unique_id", None),
         "url": base_url,
         "token": token,
         "verify_ssl": verify_ssl,
@@ -112,58 +115,23 @@ def _resolve_connection_config(hass, config: dict[str, Any]) -> dict[str, Any] |
     manual_url = _normalize_base_url(config.get(CONF_URL) or "")
     manual_token = str(config.get(CONF_TOKEN) or "").strip()
     verify_ssl = bool(config.get("verify_ssl", True))
+    if auth_method == "plex_account":
+        if not trusted_origin(manual_url):
+            _LOGGER.warning("Re-link the Plex account to select a secure Plex Direct address")
+            return None
+        verify_ssl = True
     if not manual_url or not manual_token:
         return None
 
     return {
         "entry_id": None,
+        **({"plex_server": config.get("plex_server")}
+           if auth_method in ("plex_account", "home_assistant_plex") or use_ha_plex else {}),
         "url": manual_url,
         "token": manual_token,
         "verify_ssl": verify_ssl,
     }
 
-
-def _extract_ip_candidate_from_host(hostname: str | None) -> str | None:
-    """Extract an IPv4 candidate from dash-encoded Plex hostnames."""
-    host = str(hostname or "").strip().lower()
-    if not host:
-        return None
-    first_label = host.split(".", 1)[0]
-    if not re.fullmatch(r"\d{1,3}(?:-\d{1,3}){3}", first_label):
-        return None
-    octets = first_label.split("-")
-    try:
-        if any(not (0 <= int(octet) <= 255) for octet in octets):
-            return None
-    except ValueError:
-        return None
-    return ".".join(octets)
-
-
-def _build_candidate_urls(base_url: str, verify_ssl: bool) -> list[tuple[str, bool]]:
-    """Build candidate Plex URLs with resilient local-IP fallback."""
-    candidates: list[tuple[str, bool]] = []
-
-    def _add(url: str, ssl_flag: bool) -> None:
-        normalized = _normalize_base_url(url)
-        item = (normalized, bool(ssl_flag))
-        if item not in candidates:
-            candidates.append(item)
-
-    parsed = urlparse(base_url)
-    _add(base_url, verify_ssl)
-
-    if parsed.hostname and not parsed.port:
-        _add(f"{parsed.scheme}://{parsed.hostname}:32400", verify_ssl)
-
-    ip_candidate = _extract_ip_candidate_from_host(parsed.hostname)
-    if ip_candidate:
-        port = parsed.port or 32400
-        # Direct LAN fallback for environments where *.plex.direct DNS is unavailable.
-        _add(f"http://{ip_candidate}:{port}", False)
-        _add(f"https://{ip_candidate}:{port}", False)
-
-    return candidates
 
 PLEX_SCHEMA = {
     vol.Required(CONF_TOKEN): cv.string,
@@ -181,6 +149,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
         super().__init__(session, config['tmdb_api_key'], config.get('language', 'en'))
         self.hass = hass  # Add hass reference
         self._base_url = _normalize_base_url(config[CONF_URL])
+        self._route_source = config.get("_route_source") or {"url": self._base_url}
         self._token = config[CONF_TOKEN]
         self._verify_ssl = bool(config.get("verify_ssl", True))
         self._max_items = config[CONF_MAX_ITEMS]
@@ -266,8 +235,8 @@ class PlexMediarrSensor(TMDBMediaSensor):
         headers = {"X-Plex-Token": self._token}
         try:
             async with async_timeout.timeout(10):
-                async with self._session.get(
-                    url,
+                async with plex_get(
+                    self.hass, self._session, self._route_source, url[len(self._base_url):],
                     headers=headers,
                     ssl=self._verify_ssl,
                 ) as response:
@@ -280,7 +249,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
                     else:
                         raise Exception(f"Failed to fetch recently added: {response.status}")
         except Exception as err:
-            _LOGGER.error("Error fetching recently added: %s", err)
+            _LOGGER.error("Error fetching recently added: %s", type(err).__name__)
             return None
 
     async def _download_and_cache_image(self, source, item_id, image_type):
@@ -313,8 +282,8 @@ class PlexMediarrSensor(TMDBMediaSensor):
                 }))
             async with async_timeout.timeout(10):
                 for route, params in choices:
-                    async with self._session.get(
-                        route, params=params,
+                    async with plex_get(
+                        self.hass, self._session, self._route_source, route[len(self._base_url):], params=params,
                         headers={"X-Plex-Token": self._token},
                         allow_redirects=False, ssl=self._verify_ssl,
                     ) as response:
@@ -600,47 +569,31 @@ class PlexMediarrSensor(TMDBMediaSensor):
             base_url = _normalize_base_url(raw_base_url)
             token = resolved_connection["token"]
             verify_ssl = bool(resolved_connection.get("verify_ssl", True))
-            candidate_urls = _build_candidate_urls(base_url, verify_ssl)
-
-            if raw_base_url and "://" not in raw_base_url:
-                _LOGGER.warning(
-                    "Plex URL missing scheme, assuming http://%s",
-                    raw_base_url,
-                )
-
             headers = {"X-Plex-Token": token, "Accept": "application/xml"}
-            xml_content = None
-            selected_base_url = None
-            selected_verify_ssl = verify_ssl
-            last_error = None
+            session = async_get_clientsession(hass)
 
-            async with aiohttp.ClientSession() as session:
-                for candidate, candidate_ssl in candidate_urls:
-                    url = f"{candidate}/library/sections"
-                    try:
-                        async with async_timeout.timeout(10):
-                            async with session.get(
-                                url,
-                                headers=headers,
-                                ssl=candidate_ssl,
-                            ) as response:
-                                if response.status != 200:
-                                    last_error = Exception(
-                                        f"Error fetching library sections from {candidate}: {response.status}"
-                                    )
-                                    continue
-                                xml_content = await response.text()
-                                selected_base_url = candidate
-                                selected_verify_ssl = candidate_ssl
-                                break
-                    except Exception as err:
-                        last_error = err
-                        continue
+            async def sections_xml():
+                async with plex_get(
+                    hass, session, resolved_connection,
+                    "/library/sections", headers=headers, ssl=verify_ssl,
+                ) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"Plex library sections unavailable ({response.status})")
+                    return await response.text()
 
-            if not xml_content or not selected_base_url:
-                if last_error:
-                    raise last_error
-                raise Exception("Unable to load Plex sections")
+            try:
+                async with async_timeout.timeout(12):
+                    xml_content = await sections_xml()
+            except (aiohttp.ClientConnectionError, TimeoutError, ConnectionError):
+                parsed = urlparse(base_url)
+                if ("plex_server" in resolved_connection or parsed.port is not None
+                        or not parsed.hostname or parsed.username is not None):
+                    raise
+                # Preserve the legacy manual sensor port without changing TLS or host.
+                base_url = parsed._replace(netloc=parsed.netloc + ":32400").geturl()
+                resolved_connection["url"] = base_url
+                async with async_timeout.timeout(10):
+                    xml_content = await sections_xml()
 
             # Parse XML
             root = ET.fromstring(xml_content)
@@ -648,15 +601,16 @@ class PlexMediarrSensor(TMDBMediaSensor):
                     if directory.get("key")]
 
             effective_config = dict(config)
-            effective_config[CONF_URL] = selected_base_url
+            effective_config[CONF_URL] = base_url
             effective_config[CONF_TOKEN] = token
-            effective_config["verify_ssl"] = selected_verify_ssl
+            effective_config["verify_ssl"] = verify_ssl
+            effective_config["_route_source"] = resolved_connection
 
             # Pass hass as the first argument
             return [cls(hass, async_get_clientsession(hass), effective_config, sections)]
 
         except Exception as error:
-            _LOGGER.error("Error initializing Plex sensors: %s", error)
+            _LOGGER.error("Error initializing Plex sensors: %s", type(error).__name__)
             return []
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
