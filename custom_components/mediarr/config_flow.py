@@ -659,22 +659,8 @@ def _parse_plex_server_resources(payload: Any) -> list[dict[str, Any]]:
 
 
 def _pick_preferred_plex_connection(resource: dict[str, Any]) -> dict[str, Any] | None:
-    connections = resource.get("connections")
-    if not isinstance(connections, list):
-        return None
-
-    candidates = [candidate for candidate in connections if isinstance(candidate, dict)]
-    if not candidates:
-        return None
-
-    candidates.sort(
-        key=lambda connection: (
-            bool(connection.get("relay")),
-            not bool(connection.get("local")),
-            not str(connection.get("uri", "")).startswith("https://"),
-        )
-    )
-    return dict(candidates[0])
+    from .plex_policy import account_connection
+    return account_connection(resource)
 
 
 async def _async_fetch_plex_server_resources(

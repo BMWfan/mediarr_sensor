@@ -263,9 +263,11 @@ class Artwork:
 
     async def measure(self, get, key, mode):
         start = time.monotonic()
-        body, mime = await _fetch(get, key, mode)
-        received = time.monotonic()
-        record("fetch", received - start)
+        try:
+            body, mime = await _fetch(get, key, mode)
+        finally:
+            received = time.monotonic()
+            record("fetch", received - start)
         size = len(body)
         if mode == "original":
             scaled = await self.hass.async_add_executor_job(resize, body, key[2])

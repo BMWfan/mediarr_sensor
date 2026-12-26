@@ -412,3 +412,9 @@ Fetch includes headers and body. Headers includes route selection. Do not
 sum nested timings. The via description identifies the selected route for
 an upstream read. Cache hits need no upstream route. These metrics exclude
 browser download, decoding and painting.
+
+Plex account setup and options require HTTPS Plex Direct addresses. Re-link
+older Plex accounts that stored a raw IP, HTTP or other unsupported address.
+Home Assistant Plex entries keep their configured base. A manual sensor
+without an explicit port can retry the same host on 32400 after connection
+failure, preserving the scheme and TLS verification.

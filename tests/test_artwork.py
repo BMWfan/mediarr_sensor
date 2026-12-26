@@ -209,3 +209,12 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls[0][1]["url"], "/library/metadata/77/thumb")
             request.headers["If-None-Match"] = response.headers["ETag"]
             self.assertEqual((await view.get(request, "0", "77")).status, 304)
+
+    async def test_fetch_includes_failed_transcode_before_original(self):
+        from custom_components.mediarr.image_timing import image_timings
+        self.status = 415
+        with image_timings() as phases:
+            await self.loader.load(self.key, self.get)
+        self.assertEqual(len(self.calls), 2)
+        self.assertGreaterEqual(phases["fetch"], phases["headers"] + phases["body"])
+        await self.loader.writer

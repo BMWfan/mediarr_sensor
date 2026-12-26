@@ -3,6 +3,7 @@ import hashlib
 import logging
 import xml.etree.ElementTree as ET
 import re
+import aiohttp
 import async_timeout
 import voluptuous as vol
 from tempfile import NamedTemporaryFile
@@ -12,6 +13,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 from homeassistant.const import CONF_TOKEN, CONF_URL
 import homeassistant.helpers.config_validation as cv
+from ..plex_policy import trusted_origin
 from ..plex_routes import plex_get
 from ..artwork_policy import MAX_IMAGE, SIZES, resize
 from ..common.const import CONF_MAX_ITEMS, DEFAULT_MAX_ITEMS
@@ -113,6 +115,11 @@ def _resolve_connection_config(hass, config: dict[str, Any]) -> dict[str, Any] |
     manual_url = _normalize_base_url(config.get(CONF_URL) or "")
     manual_token = str(config.get(CONF_TOKEN) or "").strip()
     verify_ssl = bool(config.get("verify_ssl", True))
+    if auth_method == "plex_account":
+        if not trusted_origin(manual_url):
+            _LOGGER.warning("Re-link the Plex account to select a secure Plex Direct address")
+            return None
+        verify_ssl = True
     if not manual_url or not manual_token:
         return None
 
@@ -563,14 +570,30 @@ class PlexMediarrSensor(TMDBMediaSensor):
             token = resolved_connection["token"]
             verify_ssl = bool(resolved_connection.get("verify_ssl", True))
             headers = {"X-Plex-Token": token, "Accept": "application/xml"}
-            async with async_timeout.timeout(12):
+            session = async_get_clientsession(hass)
+
+            async def sections_xml():
                 async with plex_get(
-                    hass, async_get_clientsession(hass), resolved_connection,
+                    hass, session, resolved_connection,
                     "/library/sections", headers=headers, ssl=verify_ssl,
                 ) as response:
                     if response.status != 200:
                         raise RuntimeError(f"Plex library sections unavailable ({response.status})")
-                    xml_content = await response.text()
+                    return await response.text()
+
+            try:
+                async with async_timeout.timeout(12):
+                    xml_content = await sections_xml()
+            except (aiohttp.ClientConnectionError, TimeoutError, ConnectionError):
+                parsed = urlparse(base_url)
+                if ("plex_server" in resolved_connection or parsed.port is not None
+                        or not parsed.hostname or parsed.username is not None):
+                    raise
+                # Preserve the legacy manual sensor port without changing TLS or host.
+                base_url = parsed._replace(netloc=parsed.netloc + ":32400").geturl()
+                resolved_connection["url"] = base_url
+                async with async_timeout.timeout(10):
+                    xml_content = await sections_xml()
 
             # Parse XML
             root = ET.fromstring(xml_content)

@@ -174,3 +174,29 @@ class Routes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(p.routes_for(self.hass, SOURCE).pending), 2)
         await self.read()
         self.assertEqual(self.calls[-1], DIRECT)
+
+    async def test_old_unsafe_account_requires_relink(self):
+        from custom_components.mediarr.server.plex import _resolve_connection_config
+        config = dict(SOURCE, auth_method="plex_account", verify_ssl=False)
+        config.update({"token": "fixture"})
+        self.assertTrue(_resolve_connection_config(self.hass, config)["verify_ssl"])
+        for url in ("http://untrusted.plex.direct", "https://foreign.invalid"):
+            self.assertIsNone(_resolve_connection_config(self.hass, dict(config, url=url)))
+
+    async def test_manual_sensor_default_port_only_on_connection_error(self):
+        from custom_components.mediarr.server import plex
+        from unittest.mock import AsyncMock, Mock
+        session = Mock()
+        ok = Response(200, {})
+        ok.text = AsyncMock(return_value='<MediaContainer><Directory key="1"/></MediaContainer>')
+        session.get.side_effect = [Response(0, {}), ok]
+        config = {"url": "https://fixture.invalid", "token": "fixture",
+                  "tmdb_api_key": "", "max_items": 10}
+        with patch.object(plex, "async_get_clientsession", return_value=session):
+            sensor, = await plex.PlexMediarrSensor.create_sensors(self.hass, config)
+            self.assertEqual(sensor._base_url, "https://fixture.invalid:32400")
+            self.assertTrue(session.get.call_args.kwargs["ssl"])
+            session.get.reset_mock()
+            session.get.side_effect = [Response(401, {})]
+            self.assertFalse(await plex.PlexMediarrSensor.create_sensors(self.hass, config))
+            session.get.assert_called_once()
