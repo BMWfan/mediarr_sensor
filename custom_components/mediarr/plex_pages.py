@@ -11,7 +11,7 @@ WINDOW = 3
 async def plex_records(get, source, key):
     """Probe the first page, then read at most three known offsets together."""
     async def page(offset):
-        response = await get(source, f"/library/sections/{key}/all", includeGuids=1,
+        response = await get(source, f"/library/sections/{key}/all", includeGuids=1, sort="addedAt:desc",
                              **{"X-Plex-Container-Start": offset,
                                 "X-Plex-Container-Size": PAGE_SIZE})
         return response.get("MediaContainer", {})

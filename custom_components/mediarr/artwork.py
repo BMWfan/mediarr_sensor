@@ -311,7 +311,15 @@ class Artwork:
                 return int(row.get("added") or 0)
             except (TypeError, ValueError):
                 return 0
-        recent = sorted(rows, key=added, reverse=True)
+        def landing_priority(row):
+            # Match Cinema's default filter, including partially watched series.
+            progress = row.get("episode_progress") or {}
+            watched = row.get("watched") is True
+            if row.get("media_type") == "tv" and progress.get("available") is True:
+                watched = not progress.get("unwatched_count")
+            return watched, -added(row)
+
+        recent = sorted(rows, key=landing_priority)
         jobs = []
         def append_images(kind, batch):
             for row in batch:
